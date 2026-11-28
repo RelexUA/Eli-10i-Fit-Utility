@@ -1,0 +1,706 @@
+import asyncio, ctypes, json, os, queue, sys, threading, time, tkinter as tk, winreg
+from pathlib import Path
+from bleak import BleakClient, BleakScanner
+from bleak.backends.device import BLEDevice
+from PIL import Image, ImageDraw, ImageTk
+import pystray
+
+SAVED = Path.home() / ".eli10i_address"
+LANG_FILE = Path.home() / ".eli10i_lang"
+STATE_FILE = Path.home() / ".eli10i_state.json"
+RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+APP_REG_NAME = "Eli10iFitUtility"
+
+SERVICE = "53527aa4-29f7-ae11-4e74-997334782568"
+WRITE = "ee684b1a-1e9b-ed3e-ee55-f894667e92ac"
+NOTIFY = "654b749c-e37f-ae1f-ebab-40ca133e3690"
+
+STRINGS = {
+    "ru": {
+        "title": "Eli 10i Fit Utility",
+        "connecting": "Подключение...",
+        "scanning": "Поиск наушников...",
+        "not_found": "Не найдены. Закройте приложение на телефоне",
+        "connected": "Подключено",
+        "err_prefix": "Ошибка: ",
+        "left": "Левый",
+        "case": "Кейс",
+        "right": "Правый",
+        "open": "Открыть",
+        "on": "вкл",
+        "off": "выкл",
+        "quit": "Закрыть",
+        "autostart": "Автозапуск с Windows",
+        "autostart_sub": "Запускать при входе в систему",
+        "low_latency": "Низкая задержка",
+        "low_latency_sub": "Для игр и видео",
+        "find": "Найти наушник",
+        "find_sub": "Сначала выньте из ушей: звук громкий",
+        "stop": "Стоп",
+    },
+    "en": {
+        "title": "Eli 10i Fit Utility",
+        "connecting": "Connecting...",
+        "scanning": "Searching for earbuds...",
+        "not_found": "Not found. Close companion app on phone",
+        "connected": "Connected",
+        "err_prefix": "Error: ",
+        "left": "Left",
+        "case": "Case",
+        "right": "Right",
+        "open": "Open",
+        "on": "on",
+        "off": "off",
+        "quit": "Quit",
+        "autostart": "Start with Windows",
+        "autostart_sub": "Launch on system sign-in",
+        "low_latency": "Low latency",
+        "low_latency_sub": "For gaming and video",
+        "find": "Find earbud",
+        "find_sub": "Take out of ears first: sound is loud",
+        "stop": "Stop",
+    },
+}
+
+def load_lang() -> str:
+    try:
+        v = LANG_FILE.read_text().strip().lower()
+        if v in STRINGS:
+            return v
+    except Exception:
+        pass
+    return "ru"
+
+def load_saved_low_latency():
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        value = data.get("low_latency")
+        return None if value is None else bool(value)
+    except Exception:
+        return None
+
+def save_low_latency(val: bool) -> None:
+    try:
+        data = {}
+        if STATE_FILE.exists():
+            try:
+                data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    data = {}
+            except Exception:
+                data = {}
+        data["low_latency"] = bool(val)
+        STATE_FILE.write_text(json.dumps(data), encoding="utf-8")
+    except Exception:
+        pass
+
+lang = load_lang()
+
+def tr(key: str) -> str:
+    return STRINGS[lang][key]
+
+def get_launch_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --tray'
+    script_path = Path(__file__).resolve()
+    python_exe = Path(sys.executable)
+    pythonw = python_exe.with_name("pythonw.exe")
+    runner = pythonw if pythonw.exists() else python_exe
+    return f'"{runner}" "{script_path}" --tray'
+
+def is_autostart_enabled() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, APP_REG_NAME)
+            return bool(val)
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return False
+
+def set_autostart_enabled(enable: bool) -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            if enable:
+                winreg.SetValueEx(key, APP_REG_NAME, 0, winreg.REG_SZ, get_launch_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, APP_REG_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception as e:
+        if sys.stdout:
+            print("AUTOSTART_ERR:", e, flush=True)
+        return False
+
+try:  # чёткий текст на Windows при масштабе больше 100%
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+except Exception:
+    pass
+
+# вторая копия не нужна; по этому имени установщик видит запущенную программу
+try:
+    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Eli10iFitUtilityMutex")
+    if ctypes.windll.kernel32.GetLastError() == 183:  # уже запущена
+        sys.exit(0)
+except AttributeError:
+    pass
+
+cmds, events = queue.Queue(), queue.Queue()
+status_key = "scanning"
+status_detail = ""
+connected = False
+
+def push_status(key: str, detail: str = ""):
+    global status_key, status_detail
+    status_key, status_detail = key, detail
+    events.put(("status", (key, detail)))
+
+def on_data(_, d):
+    events.put(("data", bytes(d)))
+
+async def find():
+    found_event = asyncio.Event()
+    found_dev = None
+
+    def callback(dev, adv):
+        nonlocal found_dev
+        if found_event.is_set():
+            return
+        name = (adv.local_name or dev.name or "").lower()
+        uuids = [u.lower() for u in (adv.service_uuids or [])]
+        if "eli 10i" in name or "eli10i" in name or SERVICE in uuids:
+            found_dev = dev
+            found_event.set()
+
+    scanner = BleakScanner(detection_callback=callback)
+    await scanner.start()
+    try:
+        await asyncio.wait_for(found_event.wait(), timeout=6.0)
+    except asyncio.TimeoutError:
+        pass
+    finally:
+        await scanner.stop()
+    return found_dev
+
+async def worker():
+    failed = False
+    while True:
+        direct = False
+        try:
+            direct = SAVED.exists() and not failed
+            if direct:
+                dev = BLEDevice(SAVED.read_text().strip(), "Eli 10i Fit", None)
+            else:
+                push_status("scanning")
+                dev = await find()
+                if not dev:
+                    failed = False
+                    push_status("not_found")
+                    await asyncio.sleep(5)  # реже сканируем, пока наушников нет
+                    continue
+            push_status("connecting")
+            async with BleakClient(dev, timeout=10) as c:
+                failed = False
+                try:
+                    SAVED.write_text(dev.address)
+                except Exception:
+                    pass
+                await c.start_notify(NOTIFY, on_data)
+                push_status("connected")
+                while not cmds.empty():
+                    cmds.get()
+                # синхронизируем сохранённое состояние низкой задержки после подключения
+                wanted = load_saved_low_latency()
+                if wanted is not None:
+                    await c.write_gatt_char(WRITE, bytes([0xBA, 0x24, wanted]), response=True)
+                    await asyncio.sleep(0.1)
+                tick = 0
+                while c.is_connected:
+                    if tick % 240 == 0:  # раз в минуту (240 * 0.25с): заряд наушников и кейса
+                        for q in (b"\xba\x02", b"\xba\x27"):
+                            await c.write_gatt_char(WRITE, q, response=True)
+                            await asyncio.sleep(0.2)
+                    while not cmds.empty():
+                        cmd_bytes = cmds.get()
+                        if sys.stdout:
+                            print("TX:", cmd_bytes.hex(), flush=True)
+                        await c.write_gatt_char(WRITE, cmd_bytes, response=True)
+                        await asyncio.sleep(0.05)
+                    tick += 1
+                    await asyncio.sleep(0.25)
+        except Exception as e:
+            failed = direct
+            push_status("err_prefix", str(e) or type(e).__name__)
+            await asyncio.sleep(2)
+
+BG, CARD, FG, MUTED, ACCENT, OFF = "#0f1115", "#1a1d24", "#f2f3f5", "#8b909c", "#ffd60a", "#3a3f4a"
+FONT = "Bahnschrift"  # есть в Windows 10 и 11
+SIZES = {11: 13, 12: 14, 14: 16, 15: 18, 17: 22, 26: 30}
+SS = 4  # сглаживание; картинки маленькие и кэшируются
+
+root = tk.Tk()
+root.title(tr("title"))
+root.configure(bg=BG)
+root.resizable(False, False)
+S = root.winfo_fpixels("1i") / 96  # масштаб экрана
+
+photo_cache = {}
+
+def aa_round_rect(w_dp, h_dp, r_dp, fill, bg=BG):
+    w_px = max(1, round(w_dp * S))
+    h_px = max(1, round(h_dp * S))
+    r_px = max(0.0, min(r_dp * S, w_px / 2, h_px / 2))
+    im = Image.new("RGBA", (w_px * SS, h_px * SS), bg)
+    draw = ImageDraw.Draw(im)
+    draw.rounded_rectangle(
+        (0, 0, w_px * SS - 1, h_px * SS - 1),
+        radius=r_px * SS,
+        fill=fill,
+    )
+    im = im.resize((w_px, h_px), Image.Resampling.LANCZOS)
+    return ImageTk.PhotoImage(im)
+
+def aa_ring(diam_dp, stroke_dp, pct, active_color, track_color=OFF, bg=CARD):
+    d_px = max(8, round(diam_dp * S))
+    st_px = max(1.0, stroke_dp * S)
+    im = Image.new("RGBA", (d_px * SS, d_px * SS), bg)
+    draw = ImageDraw.Draw(im)
+    pad = (st_px * SS) / 2
+    box = (pad, pad, d_px * SS - 1 - pad, d_px * SS - 1 - pad)
+    draw.arc(box, start=0, end=360, fill=track_color, width=round(st_px * SS))
+    if pct > 0:
+        sweep = 360.0 if pct >= 100 else max(0.0, min(100.0, pct)) * 3.6
+        draw.arc(box, start=-90, end=-90 + sweep, fill=active_color, width=round(st_px * SS))
+    im = im.resize((d_px, d_px), Image.Resampling.LANCZOS)
+    return ImageTk.PhotoImage(im)
+
+def aa_dot(diam_dp, fill, bg=BG):
+    d_px = max(4, round(diam_dp * S))
+    im = Image.new("RGBA", (d_px * SS, d_px * SS), bg)
+    draw = ImageDraw.Draw(im)
+    draw.ellipse((0, 0, d_px * SS - 1, d_px * SS - 1), fill=fill)
+    im = im.resize((d_px, d_px), Image.Resampling.LANCZOS)
+    return ImageTk.PhotoImage(im)
+
+def canvas(parent, w, h, bg=CARD):
+    return tk.Canvas(parent, width=w * S, height=h * S, bg=bg, highlightthickness=0, bd=0)
+
+def text(c, x, y, s, size, color=FG, bold=False, anchor="center", tag=""):
+    font = (FONT, -round(SIZES.get(size, size) * S), "bold" if bold else "normal")
+    return c.create_text(x * S, y * S, text=s, fill=color, font=font, anchor=anchor, tags=tag)
+
+def card(h):
+    c = canvas(root, 360, h, BG)
+    c.pack(padx=int(16 * S), pady=int(6 * S))
+    key = ("card", 360, h, 18, CARD, BG)
+    if key not in photo_cache:
+        photo_cache[key] = aa_round_rect(360, h, 18, CARD, BG)
+    c.create_image(0, 0, image=photo_cache[key], anchor="nw")
+    return c
+
+def make_toggle_card(title_key, sub_key, initial_state, on_click):
+    c = card(72)
+    c.config(cursor="hand2")
+    title_id = text(c, 18, 26, tr(title_key), 15, bold=True, anchor="w")
+    sub_id = text(c, 18, 49, tr(sub_key), 12, MUTED, anchor="w")
+    state = {"val": bool(initial_state), "last_click": 0.0}
+
+    def draw():
+        c.delete("sw")
+        track_color = ACCENT if state["val"] else OFF
+        t_key = ("sw_track", 52, 28, 14, track_color, CARD)
+        if t_key not in photo_cache:
+            photo_cache[t_key] = aa_round_rect(52, 28, 14, track_color, CARD)
+        c.create_image(290 * S, 22 * S, image=photo_cache[t_key], anchor="nw", tags="sw")
+
+        thumb_color = BG if state["val"] else FG
+        th_key = ("sw_thumb", 20, 20, 10, thumb_color, track_color)
+        if th_key not in photo_cache:
+            photo_cache[th_key] = aa_round_rect(20, 20, 10, thumb_color, track_color)
+        tx = 318 if state["val"] else 294
+        c.create_image(tx * S, 26 * S, image=photo_cache[th_key], anchor="nw", tags="sw")
+
+    def set_val(v):
+        state["val"] = bool(v)
+        draw()
+
+    def handle_click(_=None):
+        now = time.monotonic()
+        if now - state["last_click"] < 0.25:
+            return
+        state["last_click"] = now
+        on_click(state)
+
+    c.bind("<Button-1>", handle_click)
+    draw()
+    return c, title_id, sub_id, state, set_val
+
+# шапка + переключатель языка
+head = canvas(root, 360, 62, BG)
+head.pack(padx=int(16 * S), pady=(int(10 * S), 0))
+text(head, 4, 20, "Eli 10i Fit", 26, bold=True, anchor="w")
+
+dot_img_key = ("dot", 8, MUTED, BG)
+photo_cache[dot_img_key] = aa_dot(8, MUTED, BG)
+dot_item = head.create_image(6 * S, 45 * S, image=photo_cache[dot_img_key], anchor="nw")
+status = text(head, 22, 49, "", 12, MUTED, anchor="w")
+
+# переключатель RU / EN в правом верхнем углу
+lang_box = (284, 8, 356, 34)
+
+def draw_lang_switch():
+    head.delete("lang_ui")
+    x1, y1, x2, y2 = lang_box
+    w_box, h_box = x2 - x1, y2 - y1
+    bg_key = ("lang_bg", w_box, h_box, 10, CARD, BG)
+    if bg_key not in photo_cache:
+        photo_cache[bg_key] = aa_round_rect(w_box, h_box, 10, CARD, BG)
+    img_bg = head.create_image(x1 * S, y1 * S, image=photo_cache[bg_key], anchor="nw", tags="lang_ui")
+    head.tag_bind(img_bg, "<Button-1>", toggle_lang)
+
+    mid = (x1 + x2) / 2
+    cy = (y1 + y2) / 2
+    for idx, code in enumerate(("ru", "en")):
+        active = (lang == code)
+        bx1 = x1 + 3 if idx == 0 else mid + 1
+        bx2 = mid - 1 if idx == 0 else x2 - 3
+        bw, bh = bx2 - bx1, h_box - 6
+        if active:
+            pill_key = ("lang_pill", bw, bh, 7, ACCENT, CARD)
+            if pill_key not in photo_cache:
+                photo_cache[pill_key] = aa_round_rect(bw, bh, 7, ACCENT, CARD)
+            p_id = head.create_image(bx1 * S, (y1 + 3) * S, image=photo_cache[pill_key], anchor="nw", tags="lang_ui")
+            head.tag_bind(p_id, "<Button-1>", toggle_lang)
+        t_id = text(
+            head,
+            (bx1 + bx2) / 2,
+            cy,
+            code.upper(),
+            11,
+            BG if active else MUTED,
+            bold=active,
+            tag="lang_ui",
+        )
+        head.tag_bind(t_id, "<Button-1>", toggle_lang)
+
+def apply_language():
+    root.title(tr("title"))
+    draw_lang_switch()
+    refresh_status_text()
+    for k, lbl in bat_labels.items():
+        bat.itemconfig(lbl, text=tr(bat_keys[k]))
+    auto_card.itemconfig(auto_title_id, text=tr("autostart"))
+    auto_card.itemconfig(auto_sub_id, text=tr("autostart_sub"))
+    sw.itemconfig(low_title_id, text=tr("low_latency"))
+    sw.itemconfig(low_sub_id, text=tr("low_latency_sub"))
+    fc.itemconfig(find_title_id, text=tr("find"))
+    fc.itemconfig(find_sub_id, text=tr("find_sub"))
+    draw_button(0)
+    draw_button(1)
+    tray.update_menu()
+
+def toggle_lang(_=None):
+    global lang
+    lang = "en" if lang == "ru" else "ru"
+    try:
+        LANG_FILE.write_text(lang)
+    except Exception:
+        pass
+    apply_language()
+
+head.tag_bind("lang_ui", "<Enter>", lambda e: head.config(cursor="hand2"))
+head.tag_bind("lang_ui", "<Leave>", lambda e: head.config(cursor=""))
+
+# заряд
+bat = card(132)
+ring_items, values, bat_labels = {}, {}, {}
+bat_keys = {"L": "left", "C": "case", "R": "right"}
+bat_levels = {}
+
+for i, k in enumerate(("L", "C", "R")):
+    x = 64 + i * 116
+    r_key = ("ring", 76, 6, 0, ACCENT, OFF, CARD)
+    if r_key not in photo_cache:
+        photo_cache[r_key] = aa_ring(76, 6, 0, ACCENT, OFF, CARD)
+    ring_items[k] = bat.create_image((x - 38) * S, 14 * S, image=photo_cache[r_key], anchor="nw")
+    values[k] = text(bat, x, 52, "—", 17, bold=True)
+    bat_labels[k] = text(bat, x, 112, tr(bat_keys[k]), 12, MUTED)
+
+def set_battery(k, v):
+    if bat_levels.get(k) == v:
+        return
+    bat_levels[k] = v
+    color = "#32d74b" if v > 40 else ACCENT if v > 15 else "#ff453a"
+    r_key = ("ring", 76, 6, v, color, OFF, CARD)
+    if r_key not in photo_cache:
+        photo_cache[r_key] = aa_ring(76, 6, v, color, OFF, CARD)
+    bat.itemconfig(ring_items[k], image=photo_cache[r_key])
+    bat.itemconfig(values[k], text=f"{v}%")
+
+def reset_battery():
+    bat_levels.clear()
+    empty = photo_cache[("ring", 76, 6, 0, ACCENT, OFF, CARD)]
+    for k in values:
+        bat.itemconfig(ring_items[k], image=empty)
+        bat.itemconfig(values[k], text="—")
+
+# автозапуск с windows
+def on_autostart_click(state):
+    target = not state["val"]
+    if set_autostart_enabled(target):
+        set_auto(target)
+
+auto_card, auto_title_id, auto_sub_id, auto_state, set_auto = make_toggle_card(
+    "autostart", "autostart_sub", is_autostart_enabled(), on_autostart_click
+)
+
+# низкая задержка
+low = bool(load_saved_low_latency())
+last_user_toggle = 0.0
+
+def on_low_click(state):
+    global last_user_toggle
+    new_val = not low
+    last_user_toggle = time.monotonic()
+    set_low(new_val)
+    save_low_latency(new_val)
+    if not connected:
+        if sys.stdout:
+            print("LOW_TOGGLE: saved for next connection", new_val, flush=True)
+        return
+    cmd = bytes([0xBA, 0x24, 1 if new_val else 0])
+    if sys.stdout:
+        print("LOW_TOGGLE -> queued:", cmd.hex(), flush=True)
+    cmds.put(cmd)
+
+sw, low_title_id, low_sub_id, low_state, set_low_ui = make_toggle_card(
+    "low_latency", "low_latency_sub", low, on_low_click
+)
+
+def set_low(v):
+    global low
+    low = bool(v)
+    set_low_ui(low)
+
+# поиск наушников
+fc = card(118)
+find_title_id = text(fc, 18, 24, tr("find"), 15, bold=True, anchor="w")
+find_sub_id = text(fc, 18, 46, tr("find_sub"), 12, MUTED, anchor="w")
+playing = [False, False]
+
+def draw_button(side):
+    tag, x = f"b{side}", 18 + side * 168
+    fc.delete(tag)
+    on = playing[side]
+    btn_color = ACCENT if on else OFF
+    b_key = ("btn", 156, 38, 12, btn_color, CARD)
+    if b_key not in photo_cache:
+        photo_cache[b_key] = aa_round_rect(156, 38, 12, btn_color, CARD)
+    b_id = fc.create_image(x * S, 64 * S, image=photo_cache[b_key], anchor="nw", tags=tag)
+    fc.tag_bind(b_id, "<Button-1>", lambda e, s=side: beep(s))
+
+    name = tr("left" if side == 0 else "right")
+    label = f"■  {tr('stop')}" if on else f"♪  {name}"
+    t_id = text(fc, x + 78, 83, label, 14, BG if on else FG, True, tag=tag)
+    fc.tag_bind(t_id, "<Button-1>", lambda e, s=side: beep(s))
+
+def beep(side):
+    if connected:
+        playing[side] = not playing[side]
+        cmds.put(bytes([0xBA, 0x10, side, playing[side]]))
+        draw_button(side)
+
+for side in (0, 1):
+    draw_button(side)
+    fc.tag_bind(f"b{side}", "<Enter>", lambda e: fc.config(cursor="hand2"))
+    fc.tag_bind(f"b{side}", "<Leave>", lambda e: fc.config(cursor=""))
+
+tk.Frame(root, bg=BG, height=int(10 * S)).pack()
+
+# тёмный заголовок окна (Windows)
+try:
+    root.update_idletasks()
+    hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+    value = ctypes.c_int(1)
+    ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(value), 4)
+except Exception:
+    pass
+
+def refresh_status_text():
+    if status_key == "err_prefix":
+        txt = f"{tr('err_prefix')}{status_detail}"
+    else:
+        txt = tr(status_key)
+    head.itemconfig(status, text=txt[:50])
+    d_color = "#32d74b" if connected else MUTED
+    d_key = ("dot", 8, d_color, BG)
+    if d_key not in photo_cache:
+        photo_cache[d_key] = aa_dot(8, d_color, BG)
+    head.itemconfig(dot_item, image=photo_cache[d_key])
+
+draw_lang_switch()
+refresh_status_text()
+
+# трей
+low_confirmed = None  # состояние режима, о котором сообщили сами наушники
+
+def update_tooltip():
+    if not connected:
+        tip = "Eli 10i Fit: " + tr(status_key if status_key != "err_prefix" else "connecting")
+    else:
+        levels = [f"{tr(name)}: {str(bat_levels[k]) + '%' if k in bat_levels else '—'}"
+                  for k, name in bat_keys.items()]
+        mode = "—" if low_confirmed is None else tr("on" if low_confirmed else "off")
+        tip = "\n".join(levels + [f"{tr('low_latency')}: {mode}"])
+    tip = tip[:127]  # предел подсказки Windows
+    if tray.title != tip:
+        tray.title = tip
+
+def load_icon():
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    try:
+        return Image.open(base / "favicon.ico").convert("RGBA")
+    except Exception:
+        im = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im)
+        d.ellipse((2, 2, 62, 62), fill=CARD)
+        d.arc((14, 14, 50, 50), -90, 180, fill=ACCENT, width=7)
+        return im
+
+def system_is_light():
+    try:
+        path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            return bool(winreg.QueryValueEx(key, "SystemUsesLightTheme")[0])
+    except Exception:
+        return False
+
+class TrayIcon(pystray.Icon):
+    """Вместо системного меню по правой кнопке показываем своё."""
+    def _on_notify(self, wparam, lparam):
+        if lparam == 0x205:  # WM_RBUTTONUP
+            events.put(("menu", None))
+        else:
+            super()._on_notify(wparam, lparam)
+
+popup = None
+
+def close_popup(_=None):
+    global popup
+    if popup is not None:
+        popup.destroy()
+        popup = None
+
+def show_popup():
+    global popup
+    close_popup()
+    bg, fg, muted, hover = (("#f6f6f8", "#16181d", "#6b707c", "#e4e5ea")
+                            if system_is_light() else (CARD, FG, MUTED, OFF))
+    popup = tk.Toplevel(root, bg=bg)
+    popup.withdraw()
+    popup.overrideredirect(True)
+    popup.attributes("-topmost", True)
+
+    def line(parent_text, size, color, bold=False, pady=1):
+        w = tk.Label(popup, text=parent_text, bg=bg, fg=color, anchor="w", padx=round(16 * S),
+                     font=(FONT, -round(size * S), "bold" if bold else "normal"))
+        w.pack(fill="x", pady=round(pady * S))
+        return w
+
+    if connected:
+        v = {k: f"{bat_levels[k]}%" if k in bat_levels else "—" for k in bat_keys}
+        line(f"L {v['L']}   C {v['C']}   R {v['R']}", 15, fg, True, 6)
+        mode = "—" if low_confirmed is None else tr("on" if low_confirmed else "off")
+        line(f"{tr('low_latency')}: {mode}", 13, muted)
+    else:
+        line(tr("connecting" if status_key == "err_prefix" else status_key), 13, muted, False, 6)
+    tk.Frame(popup, bg=hover, height=1).pack(fill="x", pady=round(4 * S))
+
+    for key, event in (("open", "open"), ("quit", "quit")):
+        item = line(tr(key), 14, fg)
+        item.config(pady=round(3 * S), cursor="hand2")
+        item.bind("<Enter>", lambda e: e.widget.config(bg=hover))
+        item.bind("<Leave>", lambda e: e.widget.config(bg=bg))
+        item.bind("<Button-1>", lambda e, ev=event: (close_popup(), events.put((ev, None))))
+    tk.Frame(popup, bg=bg, height=round(4 * S)).pack()
+
+    popup.update_idletasks()
+    w = max(popup.winfo_reqwidth() + round(8 * S), round(170 * S))
+    h = popup.winfo_reqheight()
+    x = max(0, min(popup.winfo_pointerx(), popup.winfo_screenwidth() - w))
+    y = max(0, popup.winfo_pointery() - h - round(8 * S))
+    popup.geometry(f"{w}x{h}+{x}+{y}")
+    popup.deiconify()
+    try:  # скруглённые углы в Windows 11
+        hwnd = int(popup.wm_frame(), 16)
+        corner = ctypes.c_int(2)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner), 4)
+        ctypes.windll.user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+    popup.focus_force()
+    popup.bind("<FocusOut>", close_popup)
+    popup.bind("<Escape>", close_popup)
+
+def show_window():
+    root.deiconify()
+    root.lift()
+    root.focus_force()
+
+icon_image = load_icon()
+window_icon = ImageTk.PhotoImage(icon_image.resize((64, 64)))
+root.iconphoto(True, window_icon)
+# обработчики меню работают в другом потоке, поэтому только кладут событие в очередь
+tray = TrayIcon("eli10i", icon_image, "Eli 10i Fit Utility", pystray.Menu(
+    pystray.MenuItem(lambda item: tr("open"), lambda: events.put(("open", None)), default=True),
+    pystray.MenuItem(lambda item: tr("quit"), lambda: events.put(("quit", None))),
+))
+tray.run_detached()
+root.protocol("WM_DELETE_WINDOW", root.withdraw)
+if "--tray" in sys.argv:
+    root.withdraw()
+
+def poll():
+    global connected, low_confirmed
+    while not events.empty():
+        kind, d = events.get()
+        if kind == "menu":
+            show_popup()
+            continue
+        if kind == "open":
+            show_window()
+            continue
+        if kind == "quit":
+            tray.stop()
+            os._exit(0)
+        if kind == "status":
+            key, _ = d
+            connected = key == "connected"
+            refresh_status_text()
+            if not connected:
+                reset_battery()
+                low_confirmed = None
+                playing[:] = [False, False]
+                draw_button(0)
+                draw_button(1)
+            continue
+        if sys.stdout:
+            print("RX:", d.hex(), flush=True)
+        if d[:2] == b"\xaa\x02" and len(d) >= 5:
+            set_battery("L", d[2])
+            set_battery("R", d[4])
+        elif d[:2] == b"\xaa\x27" and len(d) >= 3:
+            set_battery("C", d[2])
+        elif d[:2] == b"\xaa\x23" and len(d) >= 3:
+            low_confirmed = d[2] == 1
+            if time.monotonic() - last_user_toggle > 1.2:
+                set_low(d[2] == 1)
+    update_tooltip()
+    # в трее окно обновлять часто незачем
+    root.after(150 if root.state() == "normal" else 400, poll)
+
+threading.Thread(target=lambda: asyncio.run(worker()), daemon=True).start()
+poll()
+root.mainloop()
