@@ -1,3 +1,5 @@
+<img width="394" height="556" alt="image" src="https://github.com/user-attachments/assets/bb774753-699d-47da-aee2-1ee2790a257f" />
+
 # Eli 10i Fit Utility
 
 Неофициальное приложение для Windows для наушников Baseus Eli 10i Fit. Windows всегда показывает их заряд на уровне 100%, а это приложение считывает реальные значения.
