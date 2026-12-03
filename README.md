@@ -32,3 +32,7 @@ Closing the window hides the app to the tray.
 
 ## Disclaimer
 Not affiliated with or endorsed by Baseus. Tested only with Eli 10i Fit. Use at your own risk.
+
+## Credits
+
+Created with the help of Gemini and Claude.
