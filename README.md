@@ -1,3 +1,5 @@
+<img width="394" height="556" alt="image" src="https://github.com/user-attachments/assets/40475c48-8229-411c-8906-a855ebf66c86" />
+
 # Eli 10i Fit Utility
 
 Unofficial Windows app for Baseus Eli 10i Fit earbuds. Windows shows them as always 100%; this app reads the real levels.
