@@ -2,6 +2,7 @@
 
 
 # Eli 10i Fit Utility
+[Русский](README.ru.md)
 
 Unofficial Windows app for Baseus Eli 10i Fit earbuds. Windows shows them as always 100%; this app reads the real levels.
 
