@@ -34,6 +34,13 @@ STRINGS = {
         "autostart_sub": "Запускать при входе в систему",
         "low_latency": "Низкая задержка",
         "low_latency_sub": "Для игр и видео",
+        "battery_check": "Проверка заряда",
+        "int60": "1 мин",
+        "int300": "5 мин",
+        "int900": "15 мин",
+        "int0": "Вручную",
+        "keep_awake": "Не давать засыпать",
+        "keep_awake_sub": "Тишина в наушники: без щелчков",
         "find": "Найти наушник",
         "find_sub": "Сначала выньте из ушей: звук громкий",
         "stop": "Стоп",
@@ -56,6 +63,13 @@ STRINGS = {
         "autostart_sub": "Launch on system sign-in",
         "low_latency": "Low latency",
         "low_latency_sub": "For gaming and video",
+        "battery_check": "Battery check",
+        "int60": "1 min",
+        "int300": "5 min",
+        "int900": "15 min",
+        "int0": "Manual",
+        "keep_awake": "Keep awake",
+        "keep_awake_sub": "Silent audio: no sleep clicks",
         "find": "Find earbud",
         "find_sub": "Take out of ears first: sound is loud",
         "stop": "Stop",
@@ -78,6 +92,47 @@ def load_saved_low_latency():
         return None if value is None else bool(value)
     except Exception:
         return None
+
+def load_keep_awake() -> bool:
+    try:
+        return bool(json.loads(STATE_FILE.read_text(encoding="utf-8")).get("keep_awake", True))
+    except Exception:
+        return True
+
+def save_keep_awake(val: bool) -> None:
+    try:
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        data["keep_awake"] = bool(val)
+        STATE_FILE.write_text(json.dumps(data), encoding="utf-8")
+    except Exception:
+        pass
+
+INTERVALS = (60, 300, 900, 0)  # секунды; 0 = только при подключении и по запросу
+
+def load_interval() -> int:
+    try:
+        value = json.loads(STATE_FILE.read_text(encoding="utf-8")).get("battery_interval", 300)
+        return value if value in INTERVALS else 300
+    except Exception:
+        return 300
+
+def save_interval(val: int) -> None:
+    try:
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        data["battery_interval"] = val
+        STATE_FILE.write_text(json.dumps(data), encoding="utf-8")
+    except Exception:
+        pass
 
 def save_low_latency(val: bool) -> None:
     try:
@@ -146,6 +201,89 @@ try:
         sys.exit(0)
 except AttributeError:
     pass
+
+class _WaveFormat(ctypes.Structure):
+    _fields_ = [("tag", ctypes.c_ushort), ("channels", ctypes.c_ushort),
+                ("rate", ctypes.c_uint), ("bytes_per_sec", ctypes.c_uint),
+                ("align", ctypes.c_ushort), ("bits", ctypes.c_ushort), ("extra", ctypes.c_ushort)]
+
+class _WaveHeader(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_void_p), ("length", ctypes.c_uint), ("recorded", ctypes.c_uint),
+                ("user", ctypes.c_size_t), ("flags", ctypes.c_uint), ("loops", ctypes.c_uint),
+                ("next", ctypes.c_void_p), ("reserved", ctypes.c_size_t)]
+
+class KeepAwake:
+    """Крутит тишину на звуковом устройстве по умолчанию, пока включено wanted.
+
+    Пока в Windows открыт звуковой поток, она не усыпляет Bluetooth-наушники,
+    и они не щёлкают при пробуждении. Каждые 30 секунд поток открывается заново,
+    чтобы он следовал за сменой устройства вывода (старый закрывается после нового).
+    """
+    REOPEN_SECONDS = 30
+
+    def __init__(self):
+        self.wanted = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    @staticmethod
+    def _open():
+        try:
+            winmm = ctypes.windll.winmm
+            winmm.waveOutOpen.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint,
+                                          ctypes.POINTER(_WaveFormat), ctypes.c_size_t,
+                                          ctypes.c_size_t, ctypes.c_uint]
+            for name in ("waveOutPrepareHeader", "waveOutWrite", "waveOutUnprepareHeader"):
+                getattr(winmm, name).argtypes = [ctypes.c_void_p, ctypes.POINTER(_WaveHeader), ctypes.c_uint]
+            winmm.waveOutReset.argtypes = [ctypes.c_void_p]
+            winmm.waveOutClose.argtypes = [ctypes.c_void_p]
+            fmt = _WaveFormat(1, 2, 44100, 44100 * 4, 4, 16, 0)  # PCM, стерео, 16 бит
+            handle = ctypes.c_void_p()
+            if winmm.waveOutOpen(ctypes.byref(handle), 0xFFFFFFFF, ctypes.byref(fmt), 0, 0, 0):
+                return None  # WAVE_MAPPER = устройство по умолчанию
+            buf = ctypes.create_string_buffer(44100 * 4)  # 1 секунда нулей
+            hdr = _WaveHeader(ctypes.cast(buf, ctypes.c_void_p), len(buf), 0, 0, 0, 0xFFFFFFFF, None, 0)
+            size = ctypes.sizeof(hdr)
+            winmm.waveOutPrepareHeader(handle, ctypes.byref(hdr), size)
+            hdr.flags |= 0x4 | 0x8  # WHDR_BEGINLOOP | WHDR_ENDLOOP: играть по кругу
+            if winmm.waveOutWrite(handle, ctypes.byref(hdr), size):
+                winmm.waveOutClose(handle)
+                return None
+            return handle, hdr, buf
+        except Exception:
+            return None
+
+    @staticmethod
+    def _close(stream):
+        try:
+            winmm = ctypes.windll.winmm
+            handle, hdr, _ = stream
+            winmm.waveOutReset(handle)
+            winmm.waveOutUnprepareHeader(handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            winmm.waveOutClose(handle)
+        except Exception:
+            pass
+
+    def _run(self):
+        stream, opened = None, 0.0
+        while True:
+            if self.wanted.is_set():
+                if stream is None or time.monotonic() - opened > self.REOPEN_SECONDS:
+                    new = self._open()
+                    if new:
+                        if stream:
+                            self._close(stream)
+                        stream, opened = new, time.monotonic()
+                    else:  # не вышло: повторим через 5 секунд, старый поток не трогаем
+                        opened = time.monotonic() - self.REOPEN_SECONDS + 5
+            elif stream:
+                self._close(stream)
+                stream = None
+            time.sleep(1)
+
+keep_awake_engine = KeepAwake()
+
+poll_interval = load_interval()
+refresh_event = threading.Event()  # «проверь заряд сейчас»
 
 cmds, events = queue.Queue(), queue.Queue()
 status_key = "scanning"
@@ -216,9 +354,13 @@ async def worker():
                 if wanted is not None:
                     await c.write_gatt_char(WRITE, bytes([0xBA, 0x24, wanted]), response=True)
                     await asyncio.sleep(0.1)
-                tick = 0
+                last_read, first = 0.0, True
                 while c.is_connected:
-                    if tick % 240 == 0:  # раз в минуту (240 * 0.25с): заряд наушников и кейса
+                    now = time.monotonic()
+                    if first or refresh_event.is_set() or (poll_interval and now - last_read >= poll_interval):
+                        first = False
+                        refresh_event.clear()
+                        last_read = now
                         for q in (b"\xba\x02", b"\xba\x27"):
                             await c.write_gatt_char(WRITE, q, response=True)
                             await asyncio.sleep(0.2)
@@ -228,7 +370,6 @@ async def worker():
                             print("TX:", cmd_bytes.hex(), flush=True)
                         await c.write_gatt_char(WRITE, cmd_bytes, response=True)
                         await asyncio.sleep(0.05)
-                    tick += 1
                     await asyncio.sleep(0.25)
         except Exception as e:
             failed = direct
@@ -238,7 +379,7 @@ async def worker():
 BG, CARD, FG, MUTED, ACCENT, OFF = "#0f1115", "#1a1d24", "#f2f3f5", "#8b909c", "#ffd60a", "#3a3f4a"
 FONT = "Bahnschrift"  # есть в Windows 10 и 11
 SIZES = {11: 13, 12: 14, 14: 16, 15: 18, 17: 22, 26: 30}
-SS = 4  # сглаживание; картинки маленькие и кэшируются
+SS = 8  # сглаживание; картинки маленькие и кэшируются
 
 root = tk.Tk()
 root.title(tr("title"))
@@ -259,7 +400,7 @@ def aa_round_rect(w_dp, h_dp, r_dp, fill, bg=BG):
         radius=r_px * SS,
         fill=fill,
     )
-    im = im.resize((w_px, h_px), Image.Resampling.LANCZOS)
+    im = im.resize((w_px, h_px), Image.Resampling.BOX)
     return ImageTk.PhotoImage(im)
 
 def aa_ring(diam_dp, stroke_dp, pct, active_color, track_color=OFF, bg=CARD):
@@ -273,7 +414,7 @@ def aa_ring(diam_dp, stroke_dp, pct, active_color, track_color=OFF, bg=CARD):
     if pct > 0:
         sweep = 360.0 if pct >= 100 else max(0.0, min(100.0, pct)) * 3.6
         draw.arc(box, start=-90, end=-90 + sweep, fill=active_color, width=round(st_px * SS))
-    im = im.resize((d_px, d_px), Image.Resampling.LANCZOS)
+    im = im.resize((d_px, d_px), Image.Resampling.BOX)
     return ImageTk.PhotoImage(im)
 
 def aa_dot(diam_dp, fill, bg=BG):
@@ -281,7 +422,7 @@ def aa_dot(diam_dp, fill, bg=BG):
     im = Image.new("RGBA", (d_px * SS, d_px * SS), bg)
     draw = ImageDraw.Draw(im)
     draw.ellipse((0, 0, d_px * SS - 1, d_px * SS - 1), fill=fill)
-    im = im.resize((d_px, d_px), Image.Resampling.LANCZOS)
+    im = im.resize((d_px, d_px), Image.Resampling.BOX)
     return ImageTk.PhotoImage(im)
 
 def canvas(parent, w, h, bg=CARD):
@@ -395,6 +536,10 @@ def apply_language():
     auto_card.itemconfig(auto_sub_id, text=tr("autostart_sub"))
     sw.itemconfig(low_title_id, text=tr("low_latency"))
     sw.itemconfig(low_sub_id, text=tr("low_latency_sub"))
+    bat.itemconfig(bat_check_label, text=tr("battery_check"))
+    draw_chip()
+    keep_card.itemconfig(keep_title_id, text=tr("keep_awake"))
+    keep_card.itemconfig(keep_sub_id, text=tr("keep_awake_sub"))
     fc.itemconfig(find_title_id, text=tr("find"))
     fc.itemconfig(find_sub_id, text=tr("find_sub"))
     draw_button(0)
@@ -414,7 +559,7 @@ head.tag_bind("lang_ui", "<Enter>", lambda e: head.config(cursor="hand2"))
 head.tag_bind("lang_ui", "<Leave>", lambda e: head.config(cursor=""))
 
 # заряд
-bat = card(132)
+bat = card(168)
 ring_items, values, bat_labels = {}, {}, {}
 bat_keys = {"L": "left", "C": "case", "R": "right"}
 bat_levels = {}
@@ -438,6 +583,28 @@ def set_battery(k, v):
         photo_cache[r_key] = aa_ring(76, 6, v, color, OFF, CARD)
     bat.itemconfig(ring_items[k], image=photo_cache[r_key])
     bat.itemconfig(values[k], text=f"{v}%")
+
+bat_check_label = text(bat, 18, 146, tr("battery_check"), 12, MUTED, anchor="w")
+
+def draw_chip():
+    bat.delete("chip")
+    key = ("chip", 96, 28, 14, OFF, CARD)
+    if key not in photo_cache:
+        photo_cache[key] = aa_round_rect(96, 28, 14, OFF, CARD)
+    bat.create_image(246 * S, 132 * S, image=photo_cache[key], anchor="nw", tags="chip")
+    text(bat, 294, 146, tr(f"int{poll_interval}"), 12, FG, True, tag="chip")
+
+def cycle_interval(_=None):
+    global poll_interval
+    poll_interval = INTERVALS[(INTERVALS.index(poll_interval) + 1) % len(INTERVALS)]
+    save_interval(poll_interval)
+    draw_chip()
+
+bat.tag_bind("chip", "<Button-1>", cycle_interval)
+bat.tag_bind("chip", "<Enter>", lambda e: bat.config(cursor="hand2"))
+bat.tag_bind("chip", "<Leave>", lambda e: bat.config(cursor=""))
+bat.bind("<Button-1>", lambda e: refresh_event.set(), add="+")  # клик по карточке: проверить сейчас
+draw_chip()
 
 def reset_battery():
     bat_levels.clear()
@@ -483,6 +650,26 @@ def set_low(v):
     global low
     low = bool(v)
     set_low_ui(low)
+
+# не давать наушникам засыпать
+keep_awake_on = load_keep_awake()
+
+def sync_keep_awake():
+    if keep_awake_on and connected:
+        keep_awake_engine.wanted.set()
+    else:
+        keep_awake_engine.wanted.clear()
+
+def on_keep_click(state):
+    global keep_awake_on
+    keep_awake_on = not keep_awake_on
+    save_keep_awake(keep_awake_on)
+    set_keep_ui(keep_awake_on)
+    sync_keep_awake()
+
+keep_card, keep_title_id, keep_sub_id, keep_state, set_keep_ui = make_toggle_card(
+    "keep_awake", "keep_awake_sub", keep_awake_on, on_keep_click
+)
 
 # поиск наушников
 fc = card(118)
@@ -595,6 +782,7 @@ def close_popup(_=None):
 
 def show_popup():
     global popup
+    refresh_event.set()
     close_popup()
     bg, fg, muted, hover = (("#f6f6f8", "#16181d", "#6b707c", "#e4e5ea")
                             if system_is_light() else (CARD, FG, MUTED, OFF))
@@ -645,6 +833,7 @@ def show_popup():
     popup.bind("<Escape>", close_popup)
 
 def show_window():
+    refresh_event.set()
     root.deiconify()
     root.lift()
     root.focus_force()
@@ -678,6 +867,7 @@ def poll():
         if kind == "status":
             key, _ = d
             connected = key == "connected"
+            sync_keep_awake()
             refresh_status_text()
             if not connected:
                 reset_battery()
