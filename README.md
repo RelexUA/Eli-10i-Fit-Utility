@@ -25,8 +25,7 @@ Closing the window hides the app to the tray.
 2. Run `build.bat`.
 3. Compile `inno_setup_script.iss` with Inno Setup.
 
+[MIT](LICENSE) © 2026 RelexUA
+
 ## Disclaimer
 Not affiliated with or endorsed by Baseus. Tested only with Eli 10i Fit. Use at your own risk.
-
-## License
-MIT
