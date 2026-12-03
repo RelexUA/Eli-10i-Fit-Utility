@@ -1,4 +1,5 @@
-<img width="394" height="556" alt="image" src="https://github.com/user-attachments/assets/40475c48-8229-411c-8906-a855ebf66c86" />
+<img width="394" height="556" alt="image" src="https://github.com/user-attachments/assets/977fb8c6-fb52-4955-8ba6-c8abb41d8944" />
+
 
 # Eli 10i Fit Utility
 
