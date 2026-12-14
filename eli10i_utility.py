@@ -1,4 +1,5 @@
 import asyncio, ctypes, json, os, queue, sys, threading, time, tkinter as tk, winreg
+import tkinter.font as tkfont
 from pathlib import Path
 from bleak import BleakClient, BleakScanner
 from bleak.backends.device import BLEDevice
@@ -622,14 +623,14 @@ bat.bind("<Button-1>", lambda e: refresh_event.set(), add="+")  # клик по 
 draw_chip()
 
 # крутилка, пока идёт проверка заряда
-def aa_spinner(d_dp, stroke_dp, start, color, bg=CARD):
+def aa_spinner(d_dp, stroke_dp, start, color, bg=CARD, track=OFF):
     d_px = max(8, round(d_dp * S))
     st_px = max(1.0, stroke_dp * S)
     im = Image.new("RGBA", (d_px * SS, d_px * SS), bg)
     draw = ImageDraw.Draw(im)
     pad = (st_px * SS) / 2
     box = (pad, pad, d_px * SS - 1 - pad, d_px * SS - 1 - pad)
-    draw.arc(box, start=0, end=360, fill=OFF, width=round(st_px * SS))
+    draw.arc(box, start=0, end=360, fill=track, width=round(st_px * SS))
     draw.arc(box, start=start, end=start + 100, fill=color, width=round(st_px * SS))
     im = im.resize((d_px, d_px), Image.Resampling.BOX)
     return ImageTk.PhotoImage(im)
@@ -654,8 +655,12 @@ def place_spinner():
 place_spinner()
 check = {"on": False, "done": False, "start": 0.0, "frame": 0}
 
+def ui_visible():
+    """Анимация нужна, только пока видно окно или меню трея."""
+    return root.state() == "normal" or popup is not None
+
 def start_check():
-    if root.state() != "normal":  # окно скрыто в трее: анимация не нужна
+    if not ui_visible():
         return
     now = time.monotonic()
     check["done"] = False
@@ -671,16 +676,20 @@ def finish_check():
 def stop_check():
     check["on"] = False
     bat.itemconfig(spinner_item, state="hidden")
+    if popup is not None and "spin" in popup_ui:
+        popup_ui["spin"].config(image=popup_frame(-1))
 
 def spin():
     if not check["on"]:
         return
     elapsed = time.monotonic() - check["start"]
-    if (check["done"] and elapsed >= MIN_SPIN_SECONDS) or elapsed >= MAX_SPIN_SECONDS or root.state() != "normal":
+    if (check["done"] and elapsed >= MIN_SPIN_SECONDS) or elapsed >= MAX_SPIN_SECONDS or not ui_visible():
         stop_check()
         return
     check["frame"] = (check["frame"] + 1) % SPIN_FRAMES
     bat.itemconfig(spinner_item, image=spinner_frame(check["frame"]))
+    if popup is not None and "spin" in popup_ui:
+        popup_ui["spin"].config(image=popup_frame(check["frame"]))
     root.after(70, spin)
 
 def reset_battery():
@@ -851,18 +860,51 @@ class TrayIcon(pystray.Icon):
 
 popup = None
 
+popup_ui = {}  # виджеты меню, которые обновляются на ходу
+
+def popup_frame(i):
+    """Кадр крутилки в цветах меню; -1 = пустое место такого же размера."""
+    key = ("pspin", popup_ui.get("bg"), i)
+    if key not in photo_cache:
+        bg = popup_ui["bg"]
+        if i < 0:
+            d = max(8, round(16 * S))
+            photo_cache[key] = ImageTk.PhotoImage(Image.new("RGBA", (d, d), bg))
+        else:
+            photo_cache[key] = aa_spinner(16, 2.5, i * (360 // SPIN_FRAMES), popup_ui["accent"], bg, popup_ui["track"])
+    return photo_cache[key]
+
+def popup_battery_text():
+    v = {k: f"{bat_levels[k]}%" if k in bat_levels else "—" for k in bat_keys}
+    return f"L {v['L']}   C {v['C']}   R {v['R']}"
+
+def popup_mode_text():
+    mode = "—" if low_confirmed is None else tr("on" if low_confirmed else "off")
+    return f"{tr('low_latency')}: {mode}"
+
+def update_popup():
+    """Пока меню открыто, новые числа появляются в нём сами."""
+    if popup is None or "bat" not in popup_ui:
+        return
+    for key, new in (("bat", popup_battery_text()), ("mode", popup_mode_text())):
+        if popup_ui[key].cget("text") != new:
+            popup_ui[key].config(text=new)
+
 def close_popup(_=None):
     global popup
     if popup is not None:
         popup.destroy()
         popup = None
+    popup_ui.clear()
 
 def show_popup():
     global popup
     refresh_event.set()
     close_popup()
+    light = system_is_light()
     bg, fg, muted, hover = (("#f6f6f8", "#16181d", "#6b707c", "#e4e5ea")
-                            if system_is_light() else (CARD, FG, MUTED, OFF))
+                            if light else (CARD, FG, MUTED, OFF))
+    popup_ui.update(bg=bg, accent="#c99700" if light else ACCENT, track="#d5d7de" if light else OFF)
     popup = tk.Toplevel(root, bg=bg)
     popup.withdraw()
     popup.overrideredirect(True)
@@ -874,11 +916,20 @@ def show_popup():
         w.pack(fill="x", pady=round(pady * S))
         return w
 
+    min_width = 0
     if connected:
-        v = {k: f"{bat_levels[k]}%" if k in bat_levels else "—" for k in bat_keys}
-        line(f"L {v['L']}   C {v['C']}   R {v['R']}", 15, fg, True, 6)
-        mode = "—" if low_confirmed is None else tr("on" if low_confirmed else "off")
-        line(f"{tr('low_latency')}: {mode}", 13, muted)
+        row = tk.Frame(popup, bg=bg)
+        row.pack(fill="x", pady=round(6 * S))
+        battery_font = (FONT, -round(15 * S), "bold")
+        popup_ui["bat"] = tk.Label(row, text=popup_battery_text(), bg=bg, fg=fg, anchor="w",
+                                   padx=round(16 * S), font=battery_font)
+        popup_ui["bat"].pack(side="left")
+        popup_ui["spin"] = tk.Label(row, image=popup_frame(check["frame"] if check["on"] else -1), bg=bg)
+        popup_ui["spin"].pack(side="left", padx=(0, round(12 * S)))
+        popup_ui["mode"] = line(popup_mode_text(), 13, muted)
+        # ширина с запасом под самые длинные числа, чтобы меню не обрезало текст
+        widest = tkfont.Font(family=FONT, size=battery_font[1], weight="bold").measure("L 100%   C 100%   R 100%")
+        min_width = widest + 2 * round(16 * S) + round(40 * S)
     else:
         line(tr("connecting" if status_key == "err_prefix" else status_key), 13, muted, False, 6)
     tk.Frame(popup, bg=hover, height=1).pack(fill="x", pady=round(4 * S))
@@ -892,7 +943,7 @@ def show_popup():
     tk.Frame(popup, bg=bg, height=round(4 * S)).pack()
 
     popup.update_idletasks()
-    w = max(popup.winfo_reqwidth() + round(8 * S), round(170 * S))
+    w = max(popup.winfo_reqwidth() + round(8 * S), round(170 * S), min_width)
     h = popup.winfo_reqheight()
     x = max(0, min(popup.winfo_pointerx(), popup.winfo_screenwidth() - w))
     y = max(0, popup.winfo_pointery() - h - round(8 * S))
@@ -970,8 +1021,9 @@ def poll():
             if time.monotonic() - last_user_toggle > 1.2:
                 set_low(d[2] == 1)
     update_tooltip()
+    update_popup()
     # в трее окно обновлять часто незачем
-    root.after(150 if root.state() == "normal" else 400, poll)
+    root.after(150 if root.state() == "normal" or popup is not None else 400, poll)
 
 threading.Thread(target=lambda: asyncio.run(worker()), daemon=True).start()
 poll()

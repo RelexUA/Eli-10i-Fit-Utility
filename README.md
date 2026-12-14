@@ -16,7 +16,7 @@ Unofficial Windows app for Baseus Eli 10i Fit earbuds. Windows shows them as alw
 - Low latency mode switch
 - Keep awake: plays inaudible silence so Windows does not put the earbuds to sleep (no more clicks and cut-off sounds after a pause)
 - Find earbud (plays a sound)
-- Tray icon with its own menu showing the battery and low latency mode, in light or dark theme to match Windows
+- Tray icon with its own menu showing the battery and low latency mode, in light or dark theme to match Windows; the menu shows the same spinner and updates the numbers while it is open
 - Start with Windows (starts hidden in the tray)
 - Russian and English interface
 
