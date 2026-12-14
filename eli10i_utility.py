@@ -38,7 +38,11 @@ STRINGS = {
         "int60": "1 мин",
         "int300": "5 мин",
         "int900": "15 мин",
-        "int0": "Вручную",
+        "int0": "По запросу",
+        "int_sub60": "Автоматически, раз в минуту",
+        "int_sub300": "Автоматически, раз в 5 минут",
+        "int_sub900": "Автоматически, раз в 15 минут",
+        "int_sub0": "Только при открытии окна или меню",
         "keep_awake": "Не давать засыпать",
         "keep_awake_sub": "Тишина в наушники: без щелчков",
         "find": "Найти наушник",
@@ -67,7 +71,11 @@ STRINGS = {
         "int60": "1 min",
         "int300": "5 min",
         "int900": "15 min",
-        "int0": "Manual",
+        "int0": "On demand",
+        "int_sub60": "Automatically, every minute",
+        "int_sub300": "Automatically, every 5 minutes",
+        "int_sub900": "Automatically, every 15 minutes",
+        "int_sub0": "Only when the window or menu opens",
         "keep_awake": "Keep awake",
         "keep_awake_sub": "Silent audio: no sleep clicks",
         "find": "Find earbud",
@@ -361,6 +369,7 @@ async def worker():
                         first = False
                         refresh_event.clear()
                         last_read = now
+                        events.put(("checking", None))
                         for q in (b"\xba\x02", b"\xba\x27"):
                             await c.write_gatt_char(WRITE, q, response=True)
                             await asyncio.sleep(0.2)
@@ -538,6 +547,7 @@ def apply_language():
     sw.itemconfig(low_sub_id, text=tr("low_latency_sub"))
     bat.itemconfig(bat_check_label, text=tr("battery_check"))
     draw_chip()
+    place_spinner()
     keep_card.itemconfig(keep_title_id, text=tr("keep_awake"))
     keep_card.itemconfig(keep_sub_id, text=tr("keep_awake_sub"))
     fc.itemconfig(find_title_id, text=tr("find"))
@@ -559,7 +569,7 @@ head.tag_bind("lang_ui", "<Enter>", lambda e: head.config(cursor="hand2"))
 head.tag_bind("lang_ui", "<Leave>", lambda e: head.config(cursor=""))
 
 # заряд
-bat = card(168)
+bat = card(196)
 ring_items, values, bat_labels = {}, {}, {}
 bat_keys = {"L": "left", "C": "case", "R": "right"}
 bat_levels = {}
@@ -571,7 +581,7 @@ for i, k in enumerate(("L", "C", "R")):
         photo_cache[r_key] = aa_ring(76, 6, 0, ACCENT, OFF, CARD)
     ring_items[k] = bat.create_image((x - 38) * S, 14 * S, image=photo_cache[r_key], anchor="nw")
     values[k] = text(bat, x, 52, "—", 17, bold=True)
-    bat_labels[k] = text(bat, x, 112, tr(bat_keys[k]), 12, MUTED)
+    bat_labels[k] = text(bat, x, 104, tr(bat_keys[k]), 12, MUTED)
 
 def set_battery(k, v):
     if bat_levels.get(k) == v:
@@ -584,15 +594,20 @@ def set_battery(k, v):
     bat.itemconfig(ring_items[k], image=photo_cache[r_key])
     bat.itemconfig(values[k], text=f"{v}%")
 
-bat_check_label = text(bat, 18, 146, tr("battery_check"), 12, MUTED, anchor="w")
+FOOT_Y = 148
+bat.create_line(18 * S, 124 * S, 342 * S, 124 * S, fill="#2b2f39")
+bat_check_label = text(bat, 18, FOOT_Y, tr("battery_check"), 15, FG, True, anchor="w")
+bat_sub_label = text(bat, 18, FOOT_Y + 25, "", 12, MUTED, anchor="w")
 
 def draw_chip():
     bat.delete("chip")
-    key = ("chip", 96, 28, 14, OFF, CARD)
+    key = ("chip", 96, 30, 15, OFF, CARD)
     if key not in photo_cache:
-        photo_cache[key] = aa_round_rect(96, 28, 14, OFF, CARD)
-    bat.create_image(246 * S, 132 * S, image=photo_cache[key], anchor="nw", tags="chip")
-    text(bat, 294, 146, tr(f"int{poll_interval}"), 12, FG, True, tag="chip")
+        photo_cache[key] = aa_round_rect(96, 30, 15, OFF, CARD)
+    bat.create_image(246 * S, (FOOT_Y - 15) * S, image=photo_cache[key], anchor="nw", tags="chip")
+    # шрифт даёт лишний отступ снизу, поэтому текст на 1 пункт выше центра
+    text(bat, 294, FOOT_Y - 1, tr(f"int{poll_interval}"), 12, FG, True, tag="chip")
+    bat.itemconfig(bat_sub_label, text=tr(f"int_sub{poll_interval}"))
 
 def cycle_interval(_=None):
     global poll_interval
@@ -605,6 +620,68 @@ bat.tag_bind("chip", "<Enter>", lambda e: bat.config(cursor="hand2"))
 bat.tag_bind("chip", "<Leave>", lambda e: bat.config(cursor=""))
 bat.bind("<Button-1>", lambda e: refresh_event.set(), add="+")  # клик по карточке: проверить сейчас
 draw_chip()
+
+# крутилка, пока идёт проверка заряда
+def aa_spinner(d_dp, stroke_dp, start, color, bg=CARD):
+    d_px = max(8, round(d_dp * S))
+    st_px = max(1.0, stroke_dp * S)
+    im = Image.new("RGBA", (d_px * SS, d_px * SS), bg)
+    draw = ImageDraw.Draw(im)
+    pad = (st_px * SS) / 2
+    box = (pad, pad, d_px * SS - 1 - pad, d_px * SS - 1 - pad)
+    draw.arc(box, start=0, end=360, fill=OFF, width=round(st_px * SS))
+    draw.arc(box, start=start, end=start + 100, fill=color, width=round(st_px * SS))
+    im = im.resize((d_px, d_px), Image.Resampling.BOX)
+    return ImageTk.PhotoImage(im)
+
+SPIN_FRAMES = 12
+MIN_SPIN_SECONDS = 1.0   # чтобы быстрый ответ не мелькал
+MAX_SPIN_SECONDS = 6.0   # ответа нет: не крутим бесконечно
+
+def spinner_frame(i):
+    key = ("spin", i)
+    if key not in photo_cache:
+        photo_cache[key] = aa_spinner(18, 3, i * (360 // SPIN_FRAMES), ACCENT)
+    return photo_cache[key]
+
+spinner_item = bat.create_image(0, FOOT_Y * S, image=spinner_frame(0), state="hidden")
+
+def place_spinner():
+    """Крутилка стоит сразу за названием, на любом языке."""
+    right_edge = bat.bbox(bat_check_label)[2] / S
+    bat.coords(spinner_item, (right_edge + 16) * S, FOOT_Y * S)
+
+place_spinner()
+check = {"on": False, "done": False, "start": 0.0, "frame": 0}
+
+def start_check():
+    if root.state() != "normal":  # окно скрыто в трее: анимация не нужна
+        return
+    now = time.monotonic()
+    check["done"] = False
+    if check["on"]:
+        return
+    check.update(on=True, start=now)
+    bat.itemconfig(spinner_item, state="normal")
+    spin()
+
+def finish_check():
+    check["done"] = True  # крутилка сама остановится, когда пройдёт минимальное время
+
+def stop_check():
+    check["on"] = False
+    bat.itemconfig(spinner_item, state="hidden")
+
+def spin():
+    if not check["on"]:
+        return
+    elapsed = time.monotonic() - check["start"]
+    if (check["done"] and elapsed >= MIN_SPIN_SECONDS) or elapsed >= MAX_SPIN_SECONDS or root.state() != "normal":
+        stop_check()
+        return
+    check["frame"] = (check["frame"] + 1) % SPIN_FRAMES
+    bat.itemconfig(spinner_item, image=spinner_frame(check["frame"]))
+    root.after(70, spin)
 
 def reset_battery():
     bat_levels.clear()
@@ -861,6 +938,9 @@ def poll():
         if kind == "open":
             show_window()
             continue
+        if kind == "checking":
+            start_check()
+            continue
         if kind == "quit":
             tray.stop()
             os._exit(0)
@@ -870,6 +950,7 @@ def poll():
             sync_keep_awake()
             refresh_status_text()
             if not connected:
+                stop_check()
                 reset_battery()
                 low_confirmed = None
                 playing[:] = [False, False]
@@ -879,6 +960,7 @@ def poll():
         if sys.stdout:
             print("RX:", d.hex(), flush=True)
         if d[:2] == b"\xaa\x02" and len(d) >= 5:
+            finish_check()
             set_battery("L", d[2])
             set_battery("R", d[4])
         elif d[:2] == b"\xaa\x27" and len(d) >= 3:

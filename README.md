@@ -11,7 +11,8 @@ Unofficial Windows app for Baseus Eli 10i Fit earbuds. Windows shows them as alw
 ## Features
 
 - Battery level of the left earbud, right earbud and charging case
-- Choose how often the battery is checked: every 1, 5 or 15 minutes, or manually
+- Choose how often the battery is checked: every 1, 5 or 15 minutes, or on demand
+- A small spinner shows while the battery is being checked and disappears when the levels arrive
 - Low latency mode switch
 - Keep awake: plays inaudible silence so Windows does not put the earbuds to sleep (no more clicks and cut-off sounds after a pause)
 - Find earbud (plays a sound)
@@ -34,7 +35,7 @@ Closing the window hides the app to the tray. To quit, use "Quit" in the tray me
 ## Notes
 
 - The earbuds report their own battery in steps of 10% (100, 90, 80...), the case reports exact values. This is a limit of the earbuds, not of the app.
-- The battery is requested over Bluetooth LE. On some PCs this can briefly interrupt audio while music is playing. If you notice it, choose a longer interval or "Manual" (the battery is then read on connect, when the window or tray menu is opened, and when you click the battery card).
+- The battery is requested over Bluetooth LE. On some PCs this can briefly interrupt audio while music is playing. If you notice it, choose a longer interval or "On demand" (the battery is then read only on connect, when the window or tray menu is opened, and when you click the battery card).
 - With Keep awake on, silence is played to the default Windows output device, so the earbuds never go to sleep on their own. Turn it off if you prefer them to save battery.
 
 ## Build from source
