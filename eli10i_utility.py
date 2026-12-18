@@ -46,6 +46,12 @@ STRINGS = {
         "int_sub0": "Только при открытии окна или меню",
         "keep_awake": "Не давать засыпать",
         "keep_awake_sub": "Тишина в наушники: без щелчков",
+        "audio_fix": "Автоисправление звука",
+        "audio_fix_sub": "Переподключит звук, если он завис",
+        "fix_now": "Исправить звук",
+        "fixing": "Переподключаю звук...",
+        "fixed": "Звук переподключён",
+        "fix_failed": "Не удалось восстановить звук",
         "find": "Найти наушник",
         "find_sub": "Сначала выньте из ушей: звук громкий",
         "stop": "Стоп",
@@ -79,6 +85,12 @@ STRINGS = {
         "int_sub0": "Only when the window or menu opens",
         "keep_awake": "Keep awake",
         "keep_awake_sub": "Silent audio: no sleep clicks",
+        "audio_fix": "Auto-fix audio",
+        "audio_fix_sub": "Reconnects audio if it gets stuck",
+        "fix_now": "Fix audio",
+        "fixing": "Reconnecting audio...",
+        "fixed": "Audio reconnected",
+        "fix_failed": "Could not restore audio",
         "find": "Find earbud",
         "find_sub": "Take out of ears first: sound is loud",
         "stop": "Stop",
@@ -117,6 +129,25 @@ def save_keep_awake(val: bool) -> None:
         except Exception:
             data = {}
         data["keep_awake"] = bool(val)
+        STATE_FILE.write_text(json.dumps(data), encoding="utf-8")
+    except Exception:
+        pass
+
+def load_audio_fix() -> bool:
+    try:
+        return bool(json.loads(STATE_FILE.read_text(encoding="utf-8")).get("audio_autofix", True))
+    except Exception:
+        return True
+
+def save_audio_fix(val: bool) -> None:
+    try:
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        data["audio_autofix"] = bool(val)
         STATE_FILE.write_text(json.dumps(data), encoding="utf-8")
     except Exception:
         pass
@@ -232,6 +263,7 @@ class KeepAwake:
 
     def __init__(self):
         self.wanted = threading.Event()
+        self.failures = 0  # подряд неудачных открытий потока: признак зависшего звука
         threading.Thread(target=self._run, daemon=True).start()
 
     @staticmethod
@@ -279,22 +311,158 @@ class KeepAwake:
                 if stream is None or time.monotonic() - opened > self.REOPEN_SECONDS:
                     new = self._open()
                     if new:
+                        self.failures = 0
                         if stream:
                             self._close(stream)
                         stream, opened = new, time.monotonic()
-                    else:  # не вышло: повторим через 5 секунд, старый поток не трогаем
+                    else:
+                        self.failures += 1  # не вышло: повторим через 5 секунд, старый поток не трогаем
                         opened = time.monotonic() - self.REOPEN_SECONDS + 5
-            elif stream:
-                self._close(stream)
-                stream = None
+            else:
+                self.failures = 0
+                if stream:
+                    self._close(stream)
+                    stream = None
             time.sleep(1)
 
 keep_awake_engine = KeepAwake()
+
+# ---- автоисправление зависшего Bluetooth-звука ----
+def probe_default_output() -> bool:
+    """True, если устройство вывода по умолчанию принимает обычный формат (звук жив)."""
+    try:
+        winmm = ctypes.windll.winmm
+        winmm.waveOutOpen.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint,
+                                      ctypes.POINTER(_WaveFormat), ctypes.c_size_t,
+                                      ctypes.c_size_t, ctypes.c_uint]
+        fmt = _WaveFormat(1, 2, 44100, 44100 * 4, 4, 16, 0)
+        return winmm.waveOutOpen(None, 0xFFFFFFFF, ctypes.byref(fmt), 0, 0, 0x1) == 0  # WAVE_FORMAT_QUERY
+    except Exception:
+        return True  # не Windows или нет winmm: не считаем это поломкой
+
+def fix_audio() -> bool:
+    """Выключает и снова включает службу A2DP Sink у наушников: Windows заново открывает звуковой поток."""
+    try:
+        class SYSTEMTIME(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_ushort) for n in
+                        ("y", "mo", "dow", "d", "h", "mi", "s", "ms")]
+
+        class DEVICE_INFO(ctypes.Structure):
+            _fields_ = [("size", ctypes.c_uint), ("address", ctypes.c_ulonglong),
+                        ("cod", ctypes.c_uint), ("connected", ctypes.c_int),
+                        ("remembered", ctypes.c_int), ("authenticated", ctypes.c_int),
+                        ("last_seen", SYSTEMTIME), ("last_used", SYSTEMTIME),
+                        ("name", ctypes.c_wchar * 248)]
+
+        class SEARCH_PARAMS(ctypes.Structure):
+            _fields_ = [("size", ctypes.c_uint), ("return_authenticated", ctypes.c_int),
+                        ("return_remembered", ctypes.c_int), ("return_unknown", ctypes.c_int),
+                        ("return_connected", ctypes.c_int), ("issue_inquiry", ctypes.c_int),
+                        ("timeout_multiplier", ctypes.c_ubyte), ("radio", ctypes.c_void_p)]
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("d1", ctypes.c_uint), ("d2", ctypes.c_ushort), ("d3", ctypes.c_ushort),
+                        ("d4", ctypes.c_ubyte * 8)]
+
+        a2dp_sink = GUID(0x0000110B, 0, 0x1000, (ctypes.c_ubyte * 8)(0x80, 0, 0, 0x80, 0x5F, 0x9B, 0x34, 0xFB))
+        bt = ctypes.WinDLL("bthprops.cpl")
+        bt.BluetoothFindFirstDevice.restype = ctypes.c_void_p
+        bt.BluetoothFindFirstDevice.argtypes = [ctypes.POINTER(SEARCH_PARAMS), ctypes.POINTER(DEVICE_INFO)]
+        bt.BluetoothFindNextDevice.argtypes = [ctypes.c_void_p, ctypes.POINTER(DEVICE_INFO)]
+        bt.BluetoothFindDeviceClose.argtypes = [ctypes.c_void_p]
+        bt.BluetoothSetServiceState.argtypes = [ctypes.c_void_p, ctypes.POINTER(DEVICE_INFO),
+                                                ctypes.POINTER(GUID), ctypes.c_uint]
+
+        params = SEARCH_PARAMS(ctypes.sizeof(SEARCH_PARAMS), 1, 1, 0, 1, 0, 0, None)
+        info = DEVICE_INFO()
+        info.size = ctypes.sizeof(DEVICE_INFO)
+        found = []
+        h = bt.BluetoothFindFirstDevice(ctypes.byref(params), ctypes.byref(info))
+        if h:
+            try:
+                while True:
+                    if "eli 10i" in info.name.lower():
+                        copy = DEVICE_INFO.from_buffer_copy(info)
+                        found.append(copy)
+                    if not bt.BluetoothFindNextDevice(h, ctypes.byref(info)):
+                        break
+            finally:
+                bt.BluetoothFindDeviceClose(h)
+        if not found:
+            return False
+        found.sort(key=lambda d: not d.connected)
+        dev = found[0]
+        r1 = bt.BluetoothSetServiceState(None, ctypes.byref(dev), ctypes.byref(a2dp_sink), 0)
+        time.sleep(2)
+        r2 = bt.BluetoothSetServiceState(None, ctypes.byref(dev), ctypes.byref(a2dp_sink), 1)
+        time.sleep(3)
+        return r1 == 0 and r2 == 0
+    except Exception:
+        return False
+
+class AudioGuard:
+    """Следит за звуком, пока наушники подключены, и чинит его, если он завис."""
+    STEP = 1
+    PROBE_SECONDS = 5
+    FAILS_NEEDED = 3
+    COOLDOWN = 60
+    MAX_TRIES = 3
+
+    def __init__(self, notify):
+        self.notify = notify
+        self.active = threading.Event()
+        self.manual = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _fix(self) -> bool:
+        self.notify("fixing")
+        ok = fix_audio()
+        time.sleep(5)
+        ok = ok and probe_default_output()
+        self.notify("fixed" if ok else "fix_failed")
+        return ok
+
+    def _run(self):
+        fails, tries, last_fix, waited = 0, 0, 0.0, 0.0
+        was_active = False
+        while True:
+            time.sleep(self.STEP)
+            if self.manual.is_set():
+                self.manual.clear()
+                self._fix()
+                fails, last_fix = 0, time.monotonic()
+                keep_awake_engine.failures = 0
+                continue
+            if not self.active.is_set():
+                if was_active:
+                    fails, tries, waited, was_active = 0, 0, 0.0, False
+                continue
+            was_active = True
+            waited += self.STEP
+            if waited < self.PROBE_SECONDS:
+                continue
+            waited = 0.0
+            if probe_default_output() and keep_awake_engine.failures < self.FAILS_NEEDED:
+                fails, tries = 0, 0
+                continue
+            fails += 1
+            if fails < self.FAILS_NEEDED or tries >= self.MAX_TRIES:
+                continue
+            if time.monotonic() - last_fix < self.COOLDOWN:
+                continue
+            tries += 1
+            last_fix = time.monotonic()
+            fails = 0
+            keep_awake_engine.failures = 0
+            if self._fix():
+                tries = 0
 
 poll_interval = load_interval()
 refresh_event = threading.Event()  # «проверь заряд сейчас»
 
 cmds, events = queue.Queue(), queue.Queue()
+audio_guard = AudioGuard(lambda k: events.put(("audio_note", k)))
+audio_note = ["", 0.0]  # текст-ключ и время, до которого он показывается в строке статуса
 status_key = "scanning"
 status_detail = ""
 connected = False
@@ -551,6 +719,8 @@ def apply_language():
     place_spinner()
     keep_card.itemconfig(keep_title_id, text=tr("keep_awake"))
     keep_card.itemconfig(keep_sub_id, text=tr("keep_awake_sub"))
+    audio_card.itemconfig(audio_title_id, text=tr("audio_fix"))
+    audio_card.itemconfig(audio_sub_id, text=tr("audio_fix_sub"))
     fc.itemconfig(find_title_id, text=tr("find"))
     fc.itemconfig(find_sub_id, text=tr("find_sub"))
     draw_button(0)
@@ -757,6 +927,25 @@ keep_card, keep_title_id, keep_sub_id, keep_state, set_keep_ui = make_toggle_car
     "keep_awake", "keep_awake_sub", keep_awake_on, on_keep_click
 )
 
+audio_fix_on = load_audio_fix()
+
+def sync_guard():
+    if audio_fix_on and connected:
+        audio_guard.active.set()
+    else:
+        audio_guard.active.clear()
+
+def on_audio_fix_click(state):
+    global audio_fix_on
+    audio_fix_on = not audio_fix_on
+    save_audio_fix(audio_fix_on)
+    set_audio_ui(audio_fix_on)
+    sync_guard()
+
+audio_card, audio_title_id, audio_sub_id, audio_state, set_audio_ui = make_toggle_card(
+    "audio_fix", "audio_fix_sub", audio_fix_on, on_audio_fix_click
+)
+
 # поиск наушников
 fc = card(118)
 find_title_id = text(fc, 18, 24, tr("find"), 15, bold=True, anchor="w")
@@ -802,7 +991,9 @@ except Exception:
     pass
 
 def refresh_status_text():
-    if status_key == "err_prefix":
+    if audio_note[0] and time.monotonic() < audio_note[1]:
+        txt = tr(audio_note[0])
+    elif status_key == "err_prefix":
         txt = f"{tr('err_prefix')}{status_detail}"
     else:
         txt = tr(status_key)
@@ -934,7 +1125,7 @@ def show_popup():
         line(tr("connecting" if status_key == "err_prefix" else status_key), 13, muted, False, 6)
     tk.Frame(popup, bg=hover, height=1).pack(fill="x", pady=round(4 * S))
 
-    for key, event in (("open", "open"), ("quit", "quit")):
+    for key, event in (("open", "open"), ("fix_now", "fix"), ("quit", "quit")):
         item = line(tr(key), 14, fg)
         item.config(pady=round(3 * S), cursor="hand2")
         item.bind("<Enter>", lambda e: e.widget.config(bg=hover))
@@ -992,6 +1183,14 @@ def poll():
         if kind == "checking":
             start_check()
             continue
+        if kind == "fix":
+            audio_guard.manual.set()
+            continue
+        if kind == "audio_note":
+            audio_note[:] = [d, time.monotonic() + (60 if d == "fixing" else 6)]
+            refresh_status_text()
+            root.after(6500, refresh_status_text)
+            continue
         if kind == "quit":
             tray.stop()
             os._exit(0)
@@ -999,6 +1198,7 @@ def poll():
             key, _ = d
             connected = key == "connected"
             sync_keep_awake()
+            sync_guard()
             refresh_status_text()
             if not connected:
                 stop_check()
