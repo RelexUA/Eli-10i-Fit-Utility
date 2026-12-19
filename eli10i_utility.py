@@ -46,6 +46,11 @@ STRINGS = {
         "int_sub0": "Только при открытии окна или меню",
         "keep_awake": "Не давать засыпать",
         "keep_awake_sub": "Тишина в наушники: без щелчков",
+        "volume_sound": "Звук громкости",
+        "volume_sound_sub": "Щелчок на каждый шаг",
+        "vol0": "Тихо",
+        "vol1": "Средне",
+        "vol2": "Громко",
         "audio_fix": "Автоисправление звука",
         "audio_fix_sub": "Переподключит звук, если он завис",
         "fix_now": "Исправить звук",
@@ -85,6 +90,11 @@ STRINGS = {
         "int_sub0": "Only when the window or menu opens",
         "keep_awake": "Keep awake",
         "keep_awake_sub": "Silent audio: no sleep clicks",
+        "volume_sound": "Volume sound",
+        "volume_sound_sub": "A click on every step",
+        "vol0": "Quiet",
+        "vol1": "Medium",
+        "vol2": "Loud",
         "audio_fix": "Auto-fix audio",
         "audio_fix_sub": "Reconnects audio if it gets stuck",
         "fix_now": "Fix audio",
@@ -129,6 +139,47 @@ def save_keep_awake(val: bool) -> None:
         except Exception:
             data = {}
         data["keep_awake"] = bool(val)
+        STATE_FILE.write_text(json.dumps(data), encoding="utf-8")
+    except Exception:
+        pass
+
+def load_volume_sound() -> bool:
+    try:
+        return bool(json.loads(STATE_FILE.read_text(encoding="utf-8")).get("volume_sound", False))
+    except Exception:
+        return False
+
+def save_volume_sound(val: bool) -> None:
+    try:
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        data["volume_sound"] = bool(val)
+        STATE_FILE.write_text(json.dumps(data), encoding="utf-8")
+    except Exception:
+        pass
+
+VOL_GAINS = (0.6, 1.0, 1.7)  # тихо / средне / громко
+
+def load_volume_level() -> int:
+    try:
+        v = json.loads(STATE_FILE.read_text(encoding="utf-8")).get("volume_sound_level", 1)
+        return v if v in (0, 1, 2) else 1
+    except Exception:
+        return 1
+
+def save_volume_level(val: int) -> None:
+    try:
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        data["volume_sound_level"] = int(val)
         STATE_FILE.write_text(json.dumps(data), encoding="utf-8")
     except Exception:
         pass
@@ -457,6 +508,140 @@ class AudioGuard:
             if self._fix():
                 tries = 0
 
+# ---- звук изменения громкости Windows (по умолчанию выключен) ----
+import atexit, io, math, shutil, struct, tempfile, wave
+
+class VolumeReader:
+    """Читает общую громкость Windows (0..100) через COM, без сторонних библиотек."""
+    def __init__(self):
+        ole = ctypes.windll.ole32
+        ole.CoInitializeEx(None, 0)
+        self.ole = ole
+        self.dev = None
+        self.ep = None
+        self.got = 0.0
+
+    def _guid(self, text):
+        g = (ctypes.c_ubyte * 16)()
+        self.ole.CLSIDFromString(text, g)
+        return g
+
+    def _call(self, obj, index, *args):
+        vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+        proto = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, *[a[0] for a in args])
+        return proto(vtbl[index])(obj, *[a[1] for a in args])
+
+    def _release(self):
+        for obj in (self.ep, self.dev):
+            if obj:
+                try:
+                    self._call(obj, 2)
+                except Exception:
+                    pass
+        self.dev = self.ep = None
+
+    def _acquire(self):
+        self._release()
+        enum, dev, ep = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+        hr = self.ole.CoCreateInstance(self._guid("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), None, 23,
+                                       self._guid("{A95664D2-9614-4F35-A746-DE8DB63617E6}"), ctypes.byref(enum))
+        if hr != 0 or not enum.value:
+            raise OSError("CoCreateInstance failed")
+        try:  # GetDefaultAudioEndpoint(eRender, eMultimedia)
+            self._call(enum, 4, (ctypes.c_uint, 0), (ctypes.c_uint, 1), (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(dev)))
+        finally:
+            self._call(enum, 2)
+        # Activate(IAudioEndpointVolume)
+        self._call(dev, 3, (ctypes.c_void_p, ctypes.cast(self._guid("{5CDF2C82-841E-4546-9722-0CF74078229A}"), ctypes.c_void_p)),
+                   (ctypes.c_uint, 23), (ctypes.c_void_p, None), (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(ep)))
+        self.dev, self.ep, self.got = dev, ep, time.monotonic()
+
+    def level(self) -> int:
+        if self.ep is None or time.monotonic() - self.got > 2:  # следим за сменой устройства вывода
+            self._acquire()
+        v = ctypes.c_float()
+        self._call(self.ep, 9, (ctypes.POINTER(ctypes.c_float), ctypes.byref(v)))
+        return round(v.value * 100)
+
+    def close(self):
+        self._release()
+
+def vs_wav(p: int, mult: float = 1.0) -> bytes:
+    """Один короткий щелчок: тон растёт с громкостью, сам щелчок тише на высоких уровнях."""
+    R = 44100
+    f = 700 + p / 100 * 900
+    gain = min(1.0, (0.85 * math.exp(-1.8 * p / 100) + 0.14) * mult)
+    pcm = []
+    for i in range(int(R * 0.035)):
+        t = i / R
+        pcm.append((math.sin(2 * math.pi * f * t) + 0.08 * math.sin(4 * math.pi * f * t))
+                   * math.exp(-t * 220) * min(1, t / 0.0015))
+    m = max(abs(x) for x in pcm)
+    # тишина перед щелчком: пока устройство «просыпается», начало звука иначе съедается
+    pcm = [0.0] * int(R * 0.03) + [x / m for x in pcm] + [0.0] * int(R * 0.01)
+    buf = io.BytesIO()
+    w = wave.open(buf, "wb")
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(R)
+    w.writeframes(b"".join(struct.pack("<h", int(x * gain * 32767)) for x in pcm))
+    w.close()
+    return buf.getvalue()
+
+class VolumeSound:
+    """Щелчок на каждый шаг громкости; при зажатой кнопке получается «расчёска».
+    Работает, только пока включён wanted."""
+    def __init__(self):
+        self.wanted = threading.Event()
+        self.level = load_volume_level()  # индекс в VOL_GAINS
+        self.dir = None
+        self.files = {}
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _path(self, p):
+        if self.dir is None:
+            self.dir = tempfile.mkdtemp(prefix="eli10i_vol_")
+            atexit.register(shutil.rmtree, self.dir, True)
+        key = (self.level, p)
+        if key not in self.files:
+            path = os.path.join(self.dir, f"{self.level}_{p}.wav")
+            with open(path, "wb") as f:
+                f.write(vs_wav(p, VOL_GAINS[self.level]))
+            self.files[key] = path
+        return self.files[key]
+
+    def _run(self):
+        reader, last = None, None
+        pending, started = False, 0.0
+        while True:
+            if not self.wanted.is_set():
+                if reader:
+                    reader.close()
+                    reader = None
+                last, pending = None, False
+                time.sleep(0.3)
+                continue
+            try:
+                import winsound
+                if reader is None:
+                    reader = VolumeReader()
+                level = reader.level()
+                if last is not None and level != last and level > 0:
+                    pending = True
+                last = level
+                # новый щелчок не раньше, чем прошлый дозвучал: иначе он обрывается и трещит;
+                # при быстром кручении лишние шаги пропускаются, а на последнем звук доигрывается
+                now = time.monotonic()
+                if pending and level > 0 and now - started >= 0.075:
+                    winsound.PlaySound(self._path(max(1, level)), winsound.SND_FILENAME | winsound.SND_ASYNC)
+                    started, pending = now, False
+            except Exception:
+                if reader:
+                    reader.close()
+                reader, last = None, None
+                time.sleep(1)
+            time.sleep(0.015)
+
+volume_sound_engine = VolumeSound()
+
 poll_interval = load_interval()
 refresh_event = threading.Event()  # «проверь заряд сейчас»
 
@@ -619,7 +804,7 @@ def card(h):
     c.create_image(0, 0, image=photo_cache[key], anchor="nw")
     return c
 
-def make_toggle_card(title_key, sub_key, initial_state, on_click):
+def make_toggle_card(title_key, sub_key, initial_state, on_click, extra_rect=None, on_extra=None):
     c = card(72)
     c.config(cursor="hand2")
     title_id = text(c, 18, 26, tr(title_key), 15, bold=True, anchor="w")
@@ -645,7 +830,11 @@ def make_toggle_card(title_key, sub_key, initial_state, on_click):
         state["val"] = bool(v)
         draw()
 
-    def handle_click(_=None):
+    def handle_click(e=None):
+        if extra_rect and e is not None and extra_rect[0] * S <= e.x <= extra_rect[2] * S \
+                and extra_rect[1] * S <= e.y <= extra_rect[3] * S:
+            on_extra()  # нажатие на «чип» внутри карточки, не на переключатель
+            return
         now = time.monotonic()
         if now - state["last_click"] < 0.25:
             return
@@ -719,6 +908,9 @@ def apply_language():
     place_spinner()
     keep_card.itemconfig(keep_title_id, text=tr("keep_awake"))
     keep_card.itemconfig(keep_sub_id, text=tr("keep_awake_sub"))
+    vol_card.itemconfig(vol_title_id, text=tr("volume_sound"))
+    vol_card.itemconfig(vol_sub_id, text=tr("volume_sound_sub"))
+    draw_vol_chip()
     audio_card.itemconfig(audio_title_id, text=tr("audio_fix"))
     audio_card.itemconfig(audio_sub_id, text=tr("audio_fix_sub"))
     fc.itemconfig(find_title_id, text=tr("find"))
@@ -926,6 +1118,43 @@ def on_keep_click(state):
 keep_card, keep_title_id, keep_sub_id, keep_state, set_keep_ui = make_toggle_card(
     "keep_awake", "keep_awake_sub", keep_awake_on, on_keep_click
 )
+
+volume_sound_on = load_volume_sound()
+if volume_sound_on:
+    volume_sound_engine.wanted.set()
+
+def on_volume_sound_click(state):
+    global volume_sound_on
+    volume_sound_on = not volume_sound_on
+    save_volume_sound(volume_sound_on)
+    set_vol_ui(volume_sound_on)
+    if volume_sound_on:
+        volume_sound_engine.wanted.set()
+    else:
+        volume_sound_engine.wanted.clear()
+
+VOL_CHIP = (198, 22, 282, 50)  # x1, y1, x2, y2 в dp
+
+def draw_vol_chip():
+    vol_card.delete("vchip")
+    w, h = VOL_CHIP[2] - VOL_CHIP[0], VOL_CHIP[3] - VOL_CHIP[1]
+    key = ("vchip", w, h, h // 2, OFF, CARD)
+    if key not in photo_cache:
+        photo_cache[key] = aa_round_rect(w, h, h // 2, OFF, CARD)
+    vol_card.create_image(VOL_CHIP[0] * S, VOL_CHIP[1] * S, image=photo_cache[key], anchor="nw", tags="vchip")
+    text(vol_card, (VOL_CHIP[0] + VOL_CHIP[2]) / 2, (VOL_CHIP[1] + VOL_CHIP[3]) / 2 - 1,
+         tr(f"vol{volume_sound_engine.level}"), 12, FG, True, tag="vchip")
+
+def cycle_vol_level():
+    volume_sound_engine.level = (volume_sound_engine.level + 1) % len(VOL_GAINS)
+    save_volume_level(volume_sound_engine.level)
+    draw_vol_chip()
+
+vol_card, vol_title_id, vol_sub_id, vol_state, set_vol_ui = make_toggle_card(
+    "volume_sound", "volume_sound_sub", volume_sound_on, on_volume_sound_click,
+    extra_rect=VOL_CHIP, on_extra=cycle_vol_level
+)
+draw_vol_chip()
 
 audio_fix_on = load_audio_fix()
 

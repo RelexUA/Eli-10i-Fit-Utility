@@ -16,6 +16,7 @@ Unofficial Windows app for Baseus Eli 10i Fit earbuds. Windows shows them as alw
 - Low latency mode switch
 - Keep awake: plays inaudible silence so Windows does not put the earbuds to sleep (no more clicks and cut-off sounds after a pause)
 - Auto-fix audio (experimental): if Windows leaves the earbuds connected but silent, the app reconnects only the audio service; also available manually as "Fix audio" in the tray menu
+- Volume sound (off by default): a short click on every Windows volume step; the tone rises with the volume, so you can hear the level without playing music; the click loudness (Quiet / Medium / Loud) is set with the button on the card
 - Find earbud (plays a sound)
 - Tray icon with its own menu showing the battery and low latency mode, in light or dark theme to match Windows; the menu shows the same spinner and updates the numbers while it is open
 - Start with Windows (starts hidden in the tray)
@@ -39,6 +40,7 @@ Closing the window hides the app to the tray. To quit, use "Quit" in the tray me
 - The battery is requested over Bluetooth LE. On some PCs this can briefly interrupt audio while music is playing. If you notice it, choose a longer interval or "On demand" (the battery is then read only on connect, when the window or tray menu is opened, and when you click the battery card).
 - With Keep awake on, silence is played to the default Windows output device, so the earbuds never go to sleep on their own. Turn it off if you prefer them to save battery.
 - Auto-fix audio checks the default output every few seconds while the earbuds are connected and tries at most 3 times per connection. It is a workaround for a Windows Bluetooth bug and can be turned off in the window.
+- Volume sound reads the system volume of the default output device and works with any device, not only the earbuds. The click gets quieter at high volume on purpose, to stay comfortable.
 
 ## Build from source
 
